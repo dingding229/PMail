@@ -26,4 +26,5 @@ export {
   mailImportExportApi,
   adminMailReportsApi,
   reportMailApi,
+  adminTlsApi,
 } from './settings'

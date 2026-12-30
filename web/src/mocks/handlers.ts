@@ -8,6 +8,7 @@ import {
   type AdminAddressRequest,
   type AdminTelegramStatus,
   type AdminTelegramUpdatePayload,
+  type AdminTlsStatus,
   type AdminTranslationPolicy,
   type AdminTranslationPolicyPatch,
   type AdminUpdateInfo,
@@ -3796,5 +3797,85 @@ export const handlers = [
       },
     ]
     return ok({ items, total: items.length, page, page_size: 20 })
+  }),
+
+  /* ==================== V10-U9 Mail TLS Certificate Status ==================== */
+
+  http.get('/api/admin/tls-status', async () => {
+    await delay(50)
+    const override =
+      typeof window !== 'undefined' ? localStorage.getItem('pmail_mock_tls_state') : null
+    const now = dayjs()
+
+    if (override === 'error') {
+      return fail('无法读取证书状态', 100, 500)
+    }
+
+    if (override === 'partial') {
+      const partialStatus: AdminTlsStatus = {
+        mode: 'auto_http',
+        state: 'partial',
+        names: [`mail.${mockPrimaryDomain}`, `imap.${mockPrimaryDomain}`, `smtp.${mockPrimaryDomain}`],
+        not_after: now.add(52, 'day').toISOString(),
+        failed: [
+          {
+            name: 'imap.studio.cn',
+            reason: 'http_challenge',
+            detail: 'acme: error 404: urn:ietf:params:acme:error:unauthorized: Invalid response from http://imap.studio.cn/.well-known/acme-challenge/token-abc123',
+          },
+          {
+            name: 'mail.studio.cn',
+            reason: 'dns',
+            detail: 'DNS A record points to CDN proxy IP 104.21.12.34 instead of server IP',
+          },
+        ],
+        checked_at: now.subtract(12, 'minute').toISOString(),
+        next_retry_at: now.add(5, 'hour').add(48, 'minute').toISOString(),
+      }
+      return ok(partialStatus)
+    }
+
+    if (override === 'disabled') {
+      const disabledStatus: AdminTlsStatus = {
+        mode: 'disabled',
+        state: 'disabled',
+        names: [],
+        not_after: null,
+        failed: [],
+        checked_at: null,
+        next_retry_at: null,
+      }
+      return ok(disabledStatus)
+    }
+
+    if (override === 'failing' || override === 'expired' || override === 'none') {
+      const warnStatus: AdminTlsStatus = {
+        mode: 'auto_http',
+        state: override,
+        names: override === 'none' ? [] : [`mail.${mockPrimaryDomain}`],
+        not_after: override === 'expired' ? now.subtract(3, 'day').toISOString() : null,
+        failed: [
+          {
+            name: `mail.${mockPrimaryDomain}`,
+            reason: override === 'failing' ? 'rate_limited' : 'other',
+            detail: 'acme: too many certificates already issued for exact set of domains; retry after cooldown window',
+          },
+        ],
+        checked_at: now.subtract(5, 'minute').toISOString(),
+        next_retry_at: now.add(2, 'hour').toISOString(),
+      }
+      return ok(warnStatus)
+    }
+
+    const okStatus: AdminTlsStatus = {
+      mode: 'auto_http',
+      state: 'ok',
+      names: [`mail.${mockPrimaryDomain}`, `imap.${mockPrimaryDomain}`, `smtp.${mockPrimaryDomain}`],
+      not_after: now.add(74, 'day').toISOString(),
+      failed: [],
+      checked_at: now.subtract(15, 'minute').toISOString(),
+      next_retry_at: null,
+    }
+    return ok(okStatus)
   }),
 ]

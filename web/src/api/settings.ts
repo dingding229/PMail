@@ -8,6 +8,7 @@ import type {
   AdminTelegramStatus,
   AdminTelegramTestResult,
   AdminTelegramUpdatePayload,
+  AdminTlsStatus,
   AdminTranslationPolicy,
   AdminTranslationPolicyPatch,
   AdminTranslationTestResult,
@@ -299,4 +300,9 @@ export const reportMailApi = {
   savePreference: (payload: ReportMailPreference) =>
     apiPut<ReportMailPreference>('/api/settings/report-mail', payload),
   apply: () => apiPost<ReportMailApplyResponse>('/api/settings/report-mail/apply', {}),
+}
+
+export const adminTlsApi = {
+  status: (signal?: AbortSignal) =>
+    apiGet<AdminTlsStatus>('/api/admin/tls-status', { signal, cache: 'no-store' }),
 }

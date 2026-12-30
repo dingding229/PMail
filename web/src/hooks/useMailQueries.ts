@@ -52,6 +52,7 @@ export const queryKeys = {
   users: (page: number, pageSize: number) => ['admin', 'users', page, pageSize] as const,
   userAddresses: (userId: number) => ['admin', 'addresses', userId] as const,
   domains: ['admin', 'domains'] as const,
+  adminTlsStatus: ['admin', 'tls-status'] as const,
   adminInbound: ['admin', 'inbound'] as const,
   adminTelegram: ['admin', 'telegram'] as const,
   adminTrash: ['admin', 'trash'] as const,

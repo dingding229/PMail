@@ -37,6 +37,7 @@ import {
   SectionLoadingState,
 } from '@/components/settings'
 import { DnsWizardModal } from './DnsWizardModal'
+import { MailTlsStatusCard } from './MailTlsStatusCard'
 
 export function DomainsSection() {
   const { t } = useTranslation()
@@ -120,7 +121,8 @@ export function DomainsSection() {
   })
 
   return (
-    <SectionCard>
+    <div className="space-y-5">
+      <SectionCard>
       <SectionHeader
         icon={Globe}
         title={t('admin.domains.title')}
@@ -313,6 +315,9 @@ export function DomainsSection() {
           onClose={() => setWizardDomain(null)}
         />
       )}
-    </SectionCard>
+      </SectionCard>
+
+      <MailTlsStatusCard />
+    </div>
   )
 }

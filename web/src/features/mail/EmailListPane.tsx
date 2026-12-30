@@ -280,7 +280,11 @@ export function EmailListPane({
               type="search"
               value={searchQuery}
               onChange={(e) => onSearchChange(e.target.value)}
-              placeholder={t('mail.searchPlaceholder')}
+              placeholder={
+                isMobile ? t('mail.searchPlaceholderMobile') : t('mail.searchPlaceholder')
+              }
+              title={t('mail.searchHint')}
+              aria-label={t('mail.searchHint')}
               className="h-8 w-full rounded-[var(--radius-sm)] border border-[var(--border-hairline)] bg-[var(--surface-subtle)] pl-8 pr-7 text-[13px] text-[var(--ink-primary)] placeholder:text-[var(--ink-subtle)] transition-colors focus:border-[var(--accent)] focus:bg-[var(--surface-canvas)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-ring)]"
             />
             {searchQuery && (

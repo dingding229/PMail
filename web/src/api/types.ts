@@ -1206,3 +1206,25 @@ export interface MailReportListResponse {
   page: number
   page_size: number
 }
+
+/* ==================== V10-U9 Mail TLS Certificate Status ==================== */
+
+export type AdminTlsMode = 'auto_http' | 'auto_dns' | 'custom' | 'disabled'
+export type AdminTlsState = 'ok' | 'partial' | 'failing' | 'expired' | 'none' | 'disabled'
+export type AdminTlsFailureReason = 'http_challenge' | 'dns' | 'rate_limited' | 'other'
+
+export interface AdminTlsFailure {
+  name: string
+  reason: AdminTlsFailureReason | string
+  detail?: string
+}
+
+export interface AdminTlsStatus {
+  mode: AdminTlsMode | string
+  state: AdminTlsState | string
+  names: string[] | null
+  not_after: string | null
+  failed: AdminTlsFailure[] | null
+  checked_at: string | null
+  next_retry_at: string | null
+}
