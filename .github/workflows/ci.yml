@@ -134,6 +134,7 @@ jobs:
           node -e 'const v = require("./package.json").version, lock = require("./package-lock.json"); if (lock.version !== v || lock.packages[""].version !== v) process.exit(1)'
           make -C .. check-version VERSION="$version"
       - run: npm ci --ignore-scripts
+      - run: npm audit --omit=dev --audit-level=high
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run i18n:check
