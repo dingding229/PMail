@@ -148,6 +148,7 @@ func registerAppRoutes(mux *http.ServeMux, version string) {
 	mux.HandleFunc("/api/address/set_primary", contextIterceptor(controllers.AddressSetPrimary))
 	mux.HandleFunc("/api/address/update", contextIterceptor(controllers.AddressUpdate))
 	mux.HandleFunc("GET /api/admin/overview", contextIterceptor(controllers.AdminOverview))
+	mux.HandleFunc("GET /api/admin/tls-status", contextIterceptor(controllers.AdminTLSStatus))
 	mux.HandleFunc("GET /api/admin/address-settings", contextIterceptor(controllers.AdminAddressSettings))
 	mux.HandleFunc("PUT /api/admin/address-settings", contextIterceptor(controllers.AdminAddressSettings))
 	mux.HandleFunc("GET /api/admin/address-requests", contextIterceptor(controllers.AdminAddressRequests))

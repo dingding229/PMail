@@ -2,13 +2,10 @@ package ssl
 
 import (
 	"context"
-	"crypto/x509"
 	"errors"
-	"fmt"
 	"net"
 	"net/netip"
 	"os"
-	"slices"
 	"strings"
 	"time"
 
@@ -111,35 +108,4 @@ func logSkipped(skipped []skippedName) {
 		parts = append(parts, item.Name+" -> "+target)
 	}
 	log.Warnf("TLS certificate: skipping mail hosts whose DNS does not point to this server (set them to DNS-only / grey cloud if a CDN proxies them; they are retried automatically): %s", strings.Join(parts, "; "))
-}
-
-// renewalDomains returns one snapshot for both the renewal decision and the
-// ACME order. A healthy certificate may expand, but never trade one configured
-// SAN for another, which could otherwise cause repeated reissuance on reload.
-func renewalDomains(ctx context.Context, cfg *config.Config, cert *x509.Certificate) ([]string, error) {
-	expiring := cert == nil || time.Until(cert.NotAfter) < 30*24*time.Hour
-	covers := func(name string) bool { return cert != nil && cert.VerifyHostname(name) == nil }
-	all := certificateDomains(cfg)
-	if !expiring && !slices.ContainsFunc(all, func(name string) bool { return !covers(name) }) {
-		return nil, nil // No missing SANs and not close to expiry: no DNS work.
-	}
-	names, skipped, uncertain := requestDomains(ctx, cfg)
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if !expiring {
-		if !slices.ContainsFunc(names, func(name string) bool { return !covers(name) }) {
-			return nil, nil
-		}
-		if slices.ContainsFunc(all, func(name string) bool { return covers(name) && !slices.Contains(names, name) }) {
-			return nil, nil
-		}
-	} else if slices.ContainsFunc(uncertain, covers) {
-		return nil, fmt.Errorf("could not verify DNS/public addresses for TLS names %s; deferring renewal", strings.Join(uncertain, ", "))
-	}
-	logSkipped(skipped)
-	if len(names) == 0 {
-		return nil, fmt.Errorf("no certificate name confirmed for HTTP-01 yet; check public addresses and DNS-only mail records (unconfirmed: %s)", strings.Join(uncertain, ", "))
-	}
-	return names, nil
 }

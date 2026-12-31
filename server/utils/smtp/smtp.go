@@ -64,7 +64,9 @@ func (c *Client) hello() error {
 	if !c.didHello {
 		c.didHello = true
 		err := c.ehlo()
-		if err != nil {
+		if IsRateLimited(err) {
+			c.helloError = err
+		} else if err != nil {
 			c.helloError = c.helo()
 		}
 	}

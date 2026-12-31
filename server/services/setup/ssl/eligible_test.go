@@ -79,24 +79,24 @@ func TestRenewalUsesConfirmedSnapshotWithoutSANChurn(t *testing.T) {
 	ctx := context.Background()
 	cfg := &config.Config{SSLType: config.SSLTypeAutoHTTP, HttpsEnabled: 2, WebDomain: "smtp.a.test", Domains: []string{"a.test"}}
 	cert := &x509.Certificate{DNSNames: []string{"smtp.a.test", "pop.a.test", "imap.a.test"}, NotAfter: time.Now().Add(90 * 24 * time.Hour)}
-	if names, err := renewalDomains(ctx, cfg, cert); len(names) != 0 || err != nil || calls != 0 {
+	if names, _, err := renewalPlan(ctx, cfg, cert, time.Now()); len(names) != 0 || err != nil || calls != 0 {
 		t.Fatalf("fully covered healthy cert must not query DNS: %v, %v (%d calls)", names, err, calls)
 	}
 	cert.DNSNames = []string{"smtp.a.test"}
-	if names, err := renewalDomains(ctx, cfg, cert); len(names) != 0 || err != nil {
+	if names, _, err := renewalPlan(ctx, cfg, cert, time.Now()); len(names) != 0 || err != nil {
 		t.Fatalf("healthy certificate must not exchange SMTP for IMAP: %v, %v", names, err)
 	}
 	cert.DNSNames = []string{"imap.a.test"}
-	if names, err := renewalDomains(ctx, cfg, cert); len(names) != 0 || err != nil {
+	if names, _, err := renewalPlan(ctx, cfg, cert, time.Now()); len(names) != 0 || err != nil {
 		t.Fatalf("mixed addresses and partial DNS responses must not trigger expansion: %v, %v", names, err)
 	}
 	records["smtp.a.test"] = []netip.Addr{v4, v6}
-	if names, err := renewalDomains(ctx, cfg, cert); !slices.Equal(names, []string{"smtp.a.test", "imap.a.test"}) || err != nil {
+	if names, _, err := renewalPlan(ctx, cfg, cert, time.Now()); !slices.Equal(names, []string{"smtp.a.test", "imap.a.test"}) || err != nil {
 		t.Fatalf("confirmed expansion: %v, %v", names, err)
 	}
 	cert.NotAfter = time.Now().Add(time.Hour)
 	cert.DNSNames = append(cert.DNSNames, "pop.a.test")
-	if names, err := renewalDomains(ctx, cfg, cert); len(names) != 0 || err == nil {
+	if names, _, err := renewalPlan(ctx, cfg, cert, time.Now()); len(names) != 0 || err == nil {
 		t.Fatalf("temporary DNS failure must not remove an existing name at renewal: %v, %v", names, err)
 	}
 }

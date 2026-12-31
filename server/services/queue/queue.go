@@ -21,6 +21,7 @@ import (
 	"github.com/Jinnrry/pmail/models"
 	"github.com/Jinnrry/pmail/services/maintenance"
 	pcontext "github.com/Jinnrry/pmail/utils/context"
+	pmailsmtp "github.com/Jinnrry/pmail/utils/smtp"
 	smtp "github.com/emersion/go-smtp"
 	log "github.com/sirupsen/logrus"
 	"xorm.io/xorm"
@@ -35,6 +36,8 @@ const (
 	StatusSending = "sending"
 	StatusSent    = "sent"
 	StatusFailed  = "failed"
+
+	claimLease = 10 * time.Minute
 )
 
 // ErrQueued is returned in the per-recipient result map for an accepted queue item.
@@ -190,12 +193,17 @@ func List(userID int, admin bool) ([]models.OutboundQueue, error) {
 }
 
 func Retry(id, userID int, admin bool) error {
+	return retryAt(id, userID, admin, time.Now())
+}
+
+func retryAt(id, userID int, admin bool, now time.Time) error {
 	q := db.Instance.ID(id).Where("status<>?", StatusSending)
 	if !admin {
 		q = q.Where("user_id=?", userID)
 	}
-	updated, err := q.Cols("status", "attempts", "next_retry_at", "last_error", "lease_until", "lease_epoch", "updated").Update(&models.OutboundQueue{
-		Status: StatusPending, Attempts: 0, NextRetryAt: time.Now(), LastError: "", LeaseUntil: nil, Updated: time.Now(),
+	updated, err := q.Table(&models.OutboundQueue{}).NoAutoTime().Update(map[string]any{
+		"status": StatusPending, "attempts": 0, "rate_limit_attempts": manualRetry,
+		"next_retry_at": queueDBTime(now), "last_error": "", "lease_until": nil, "lease_epoch": 0, "updated": queueDBTime(now),
 	})
 	if err == nil && updated == 0 {
 		return ErrNotFound
@@ -273,7 +281,8 @@ func worker(ctx context.Context, id int) {
 	for maintenance.Wait(ctx) {
 		delay := time.Second
 		maintenance.Work(ctx, func(ctx context.Context) {
-			row, ok, err := claimOneContext(ctx)
+			claimedAt := time.Now()
+			row, ok, err := claimOneAt(ctx, claimedAt, &deliveryCooldown)
 			if err != nil {
 				if ctx.Err() == nil {
 					log.Errorf("outbound queue worker %d claim failed: %v", id, err)
@@ -285,15 +294,7 @@ func worker(ctx context.Context, id int) {
 				return
 			}
 			delay = 0
-			if err := deliver(ctx, row); err != nil {
-				if ctx.Err() != nil {
-					requeueCancelled(row)
-				} else {
-					handleFailure(ctx, row, err)
-				}
-			} else {
-				handleSuccess(row)
-			}
+			processClaim(ctx, row, claimedAt, time.Now, &deliveryCooldown, retryJitter)
 		})
 		if delay > 0 {
 			wait(ctx, delay)
@@ -343,25 +344,65 @@ func recoverExpiredLeases(now time.Time) error {
 	return err
 }
 
+// Xorm map updates bind time.Time directly. Use the same database wall clock
+// as Xorm's datetime columns, especially for SQLite's UTC text comparisons.
+func queueDBTime(value time.Time) string {
+	return value.In(db.Instance.GetTZDatabase()).Format("2006-01-02 15:04:05")
+}
+
 func claimOneContext(ctx context.Context) (models.OutboundQueue, bool, error) {
+	return claimOneAt(ctx, time.Now(), &deliveryCooldown)
+}
+
+func claimOneAt(ctx context.Context, now time.Time, cooldown *domainCooldown) (models.OutboundQueue, bool, error) {
+	// Keyset scan only narrow due-row metadata. Don't lock, load payloads,
+	// mutate retry times, or increment attempts for blocked candidates.
+	const batch = 128
+	limit, after := 8, 0
+	for ctx.Err() == nil {
+		var candidates []models.OutboundQueue
+		err := db.Instance.Context(ctx).Cols("id", "rcpt_to", "rate_limit_attempts", "created").
+			Where("status=? AND next_retry_at<=? AND id>?", StatusPending, queueDBTime(now), after).Asc("id").Limit(limit).Find(&candidates)
+		if err != nil {
+			return models.OutboundQueue{}, false, err
+		}
+		for _, candidate := range candidates {
+			after = candidate.ID
+			if candidate.RateLimitAttempts != manualRetry && !rateLimitExpired(candidate, now) &&
+				cooldown.blocked(recipientDomain(candidate.RcptTo), now) {
+				continue
+			}
+			row, err := claimCandidate(ctx, candidate.ID, now, cooldown)
+			if err != nil || row.ID != 0 {
+				return row, row.ID != 0 && err == nil, err
+			}
+		}
+		if len(candidates) < limit {
+			break
+		}
+		limit = batch
+	}
+	return models.OutboundQueue{}, false, ctx.Err()
+}
+
+func claimCandidate(ctx context.Context, id int, now time.Time, cooldown *domainCooldown) (models.OutboundQueue, error) {
 	var row models.OutboundQueue
-	now := time.Now()
-	lease := now.Add(10 * time.Minute)
-	// Use the shared transaction helper with a concrete xorm session below.
-	var claimErr error
-	claimErr = db.Transaction(db.Instance, func(session *xorm.Session) error {
+	lease := now.Add(claimLease)
+	err := db.Transaction(db.Instance, func(session *xorm.Session) error {
 		session.Context(ctx)
 		row = models.OutboundQueue{}
 		var found bool
+		var err error
 		if db.Instance.DriverName() == "sqlite" {
-			found, claimErr = session.Where("status=? AND next_retry_at<=?", StatusPending, now).Asc("id").Limit(1).Get(&row)
+			found, err = session.ID(id).Where("status=? AND next_retry_at<=?", StatusPending, queueDBTime(now)).Get(&row)
 		} else {
-			found, claimErr = session.SQL("SELECT * FROM outbound_queue WHERE status=? AND next_retry_at<=? ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED", StatusPending, now).Get(&row)
+			found, err = session.SQL("SELECT * FROM outbound_queue WHERE id=? AND status=? AND next_retry_at<=? FOR UPDATE SKIP LOCKED", id, StatusPending, queueDBTime(now)).Get(&row)
 		}
-		if claimErr != nil || !found {
-			if claimErr != nil {
-				return claimErr
-			}
+		if err != nil {
+			return err
+		}
+		expired := rateLimitExpired(row, now)
+		if !found || (!expired && row.RateLimitAttempts != manualRetry && cooldown.blocked(recipientDomain(row.RcptTo), now)) {
 			row = models.OutboundQueue{}
 			return nil
 		}
@@ -378,26 +419,24 @@ func claimOneContext(ctx context.Context) (models.OutboundQueue, bool, error) {
 		}
 		// Reuse the lease clock for updated; disable Xorm automatic timestamps
 		// so PostgreSQL sees only one assignment to that column.
-		n, claimErr := session.Table(&models.OutboundQueue{}).ID(row.ID).Where("status=? AND lease_fence=?", StatusPending, row.LeaseFence).NoAutoTime().Cols("status", "attempts", "lease_until", "updated", "lease_fence", "lease_epoch").Update(map[string]interface{}{
-			"status": StatusSending, "attempts": row.Attempts + 1, "lease_until": lease, "updated": now, "lease_fence": row.LeaseFence + 1, "lease_epoch": lease.Unix(),
-		})
-		if claimErr == nil && n == 0 {
-			row = models.OutboundQueue{}
+		attempts := row.Attempts
+		if !expired {
+			attempts++
 		}
-		return claimErr
+		n, err := session.Table(&models.OutboundQueue{}).ID(row.ID).Where("status=? AND lease_fence=?", StatusPending, row.LeaseFence).NoAutoTime().Update(map[string]any{
+			"status": StatusSending, "attempts": attempts, "lease_until": queueDBTime(lease), "updated": queueDBTime(now), "lease_fence": row.LeaseFence + 1, "lease_epoch": lease.Unix(),
+		})
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			row = models.OutboundQueue{}
+			return nil
+		}
+		row.Status, row.Attempts, row.LeaseFence, row.LeaseUntil, row.LeaseEpoch = StatusSending, attempts, row.LeaseFence+1, &lease, lease.Unix()
+		return nil
 	})
-	if claimErr != nil {
-		return models.OutboundQueue{}, false, claimErr
-	}
-	if row.ID == 0 {
-		return models.OutboundQueue{}, false, nil
-	}
-	row.Attempts++
-	row.Status = StatusSending
-	row.LeaseFence++
-	row.LeaseUntil = &lease
-	row.LeaseEpoch = lease.Unix()
-	return row, true, nil
+	return row, err
 }
 
 func deliver(ctx context.Context, row models.OutboundQueue) error {
@@ -411,44 +450,83 @@ func deliver(ctx context.Context, row models.OutboundQueue) error {
 	return fn(pctx, row.MailFrom, row.RawData, row.RcptTo)
 }
 
-func requeueCancelled(row models.OutboundQueue) {
-	_, err := db.Instance.Table(&models.OutboundQueue{}).ID(row.ID).Where("status=? AND lease_fence=?", StatusSending, row.LeaseFence).NoAutoTime().Cols("status", "attempts", "lease_until", "lease_epoch", "updated").Update(map[string]any{"status": StatusPending, "attempts": max(0, row.Attempts-1), "lease_until": nil, "lease_epoch": 0, "updated": time.Now()})
+func requeueCancelled(row models.OutboundQueue, now time.Time, counted bool) {
+	attempts := row.Attempts
+	if counted {
+		attempts = max(0, attempts-1)
+	}
+	_, err := db.Instance.Table(&models.OutboundQueue{}).ID(row.ID).Where("status=? AND lease_fence=?", StatusSending, row.LeaseFence).NoAutoTime().Update(map[string]any{"status": StatusPending, "attempts": attempts, "lease_until": nil, "lease_epoch": 0, "updated": queueDBTime(now)})
 	if err != nil {
 		log.Errorf("requeue cancelled delivery %d: %v", row.ID, err)
 	}
 }
 
 func handleSuccess(row models.OutboundQueue) {
-	now := time.Now()
-	n, err := db.Instance.Table(&models.OutboundQueue{}).ID(row.ID).Where("status=? AND lease_fence=?", StatusSending, row.LeaseFence).NoAutoTime().Cols("status", "lease_until", "lease_epoch", "last_error", "updated").Update(map[string]interface{}{
-		"status": StatusSent, "lease_until": nil, "lease_epoch": 0, "last_error": "", "updated": now,
+	handleSuccessAt(row, time.Now(), func() {})
+}
+
+func handleSuccessAt(row models.OutboundQueue, now time.Time, committed func()) {
+	n, err := db.Instance.Table(&models.OutboundQueue{}).ID(row.ID).Where("status=? AND lease_fence=?", StatusSending, row.LeaseFence).NoAutoTime().Update(map[string]any{
+		"status": StatusSent, "lease_until": nil, "lease_epoch": 0, "last_error": "", "rate_limit_attempts": 0, "updated": queueDBTime(now),
 	})
 	if err != nil {
 		log.Errorf("mark outbound queue %d sent failed: %v", row.ID, err)
 		return
 	}
 	if n > 0 {
+		committed()
 		updateParent(row, false)
 	}
 }
 
 func handleFailure(ctx context.Context, row models.OutboundQueue, deliveryErr error) {
-	permanent := permanentError(deliveryErr)
-	final := permanent || row.Attempts >= row.MaxAttempts
-	now := time.Now()
+	handleFailureAt(ctx, row, deliveryErr, time.Now(), retryJitter, false, func(time.Duration) {})
+}
+
+func ordinaryRetryDelay(attempts int) time.Duration {
+	return retryDelays[min(max(0, attempts-1), len(retryDelays)-1)]
+}
+
+func handleFailureAt(ctx context.Context, row models.OutboundQueue, deliveryErr error, now time.Time, jitter func(time.Duration) time.Duration, expired bool, committed func(time.Duration)) {
+	final := permanentError(deliveryErr) || row.Attempts >= row.MaxAttempts
 	status := StatusPending
-	next := now.Add(retryDelays[min(row.Attempts-1, len(retryDelays)-1)])
-	if final {
-		status = StatusFailed
+	next := now.Add(ordinaryRetryDelay(row.Attempts))
+	limitedAttempts := 0
+	var cooldown time.Duration
+	if expired {
+		final, next = true, now
+	} else if pmailsmtp.IsRateLimited(deliveryErr) {
+		// The claim counts a provisional attempt. An explicit SMTP throttle
+		// uses its own retry budget, including when this reply arrives at expiry.
+		row.Attempts = max(0, row.Attempts-1)
+		limitedAttempts = min(max(0, row.RateLimitAttempts)+1, len(rateLimitDelays))
+		base := rateLimitDelays[limitedAttempts-1]
+		cooldown = base + jitter(base)
+		deadline := row.Created.Add(rateLimitLifetime)
+		final = !now.Before(deadline)
+		next = now.Add(cooldown)
+		if next.After(deadline) {
+			next = deadline
+			if now.After(deadline) {
+				next = now
+			}
+		}
 	}
-	n, err := db.Instance.Table(&models.OutboundQueue{}).ID(row.ID).Where("status=? AND lease_fence=?", StatusSending, row.LeaseFence).NoAutoTime().Cols("status", "next_retry_at", "last_error", "lease_until", "lease_epoch", "updated").Update(map[string]interface{}{
-		"status": status, "next_retry_at": next, "last_error": deliveryErr.Error(), "lease_until": nil, "lease_epoch": 0, "updated": now,
+	if final {
+		status, limitedAttempts = StatusFailed, 0
+	}
+	n, err := db.Instance.Table(&models.OutboundQueue{}).ID(row.ID).Where("status=? AND lease_fence=?", StatusSending, row.LeaseFence).NoAutoTime().Update(map[string]any{
+		"status": status, "attempts": row.Attempts, "next_retry_at": queueDBTime(next), "last_error": deliveryErr.Error(), "lease_until": nil, "lease_epoch": 0, "rate_limit_attempts": limitedAttempts, "updated": queueDBTime(now),
 	})
 	if err != nil {
 		log.Errorf("mark outbound queue %d failure failed: %v", row.ID, err)
 		return
 	}
-	if final && n > 0 {
+	if n == 0 {
+		return
+	}
+	committed(cooldown)
+	if final {
 		row.LastError = deliveryErr.Error()
 		updateParent(row, true)
 		handlers.RLock()

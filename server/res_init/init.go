@@ -157,6 +157,10 @@ func Init(serverVersion string) {
 			}
 		}
 
+		tlsConfig := *cfg
+		tlsConfig.Domain, tlsConfig.Domains = domain.DefaultName(), domain.Names()
+		tlsSchedule := ssl.BeginCertificateSchedule(&tlsConfig, cert)
+
 		ctx, stopScheduler := stdcontext.WithCancel(stdcontext.Background())
 		clamavEnabled, _, err := inbound.ClamAVPolicy(ctx)
 		if err != nil {
@@ -201,7 +205,7 @@ func Init(serverVersion string) {
 			})
 		}()
 		c9Workers = append(c9Workers, addressDone)
-		drainScheduler := cron_server.Start(ctx, cfg, cert)
+		drainScheduler := cron_server.Start(ctx, cfg, cert, tlsSchedule)
 
 		restart := false
 		select {

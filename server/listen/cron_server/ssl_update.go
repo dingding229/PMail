@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"slices"
 	"time"
 
@@ -29,8 +30,8 @@ const (
 
 // Start is called for every service generation, independently of the TLS mode.
 // Future scheduler workers can share its context and stop on reload or shutdown.
-func Start(ctx context.Context, cfg *config.Config, active *tls.Certificate) func(context.Context) error {
-	go certificateMaintenance(ctx, cfg, active)
+func Start(ctx context.Context, cfg *config.Config, active *tls.Certificate, schedule ssl.CertificateSchedule) func(context.Context) error {
+	go certificateMaintenance(ctx, cfg, active, schedule)
 	go auth.RunCleanup(ctx)
 	archiveDone := make(chan struct{})
 	go func() { defer close(archiveDone); archiveCleanup(ctx) }()
@@ -50,37 +51,50 @@ func Start(ctx context.Context, cfg *config.Config, active *tls.Certificate) fun
 	}
 }
 
-func certificateMaintenance(ctx context.Context, cfg *config.Config, active *tls.Certificate) {
+func certificateMaintenance(ctx context.Context, cfg *config.Config, active *tls.Certificate, schedule ssl.CertificateSchedule) {
 	if cfg.SSLType == config.SSLTypeDisabled {
 		return
 	}
 
-	backoff := certificateRetryMin
 	for ctx.Err() == nil {
-		var err error
-		reload := false
 		if !maintenance.Wait(ctx) {
 			return
 		}
+		delay, reload := certificateCheckInterval, false
 		if !maintenance.Work(ctx, func(ctx context.Context) {
 			current := *cfg
 			current.Domain, current.Domains = domain.DefaultName(), domain.Names()
-			var cert *tls.Certificate
-			cert, err = ssl.LoadCertificate(&current)
-			if err == nil && certificateChanged(active, cert) {
+			now := time.Now()
+			cert, err := ssl.ReadCertificate(&current)
+			if ssl.CertificateValid(cert, now) && certificateChanged(active, cert) {
+				schedule.Resume(&current, cert)
 				reload = true
 				return
 			}
+			if !ssl.CertificateValid(cert, now) && ssl.CertificateValid(active, now) {
+				cert = active // A failed file read must not drop a usable active SAN.
+			}
+			retry, backoff := schedule.Resume(&current, cert)
+			if now.Before(retry) {
+				delay = retry.Sub(now)
+				return
+			}
+			result := ssl.CheckResult{Certificate: cert}
 			if ssl.Automatic(cfg) {
-				var replaced bool
-				replaced, err = ssl.MaintainCertificate(ctx, &current, cert)
-				if replaced {
-					cert, err = ssl.LoadCertificate(&current)
-					if err == nil && certificateChanged(active, cert) {
-						reload = true
-						return
-					}
-				}
+				result, err = ssl.MaintainCertificate(ctx, &current, cert, now)
+			} else if err == nil && !ssl.CertificateValid(cert, now) {
+				err = errors.New("custom TLS certificate is not currently valid")
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			var next time.Time
+			checked := time.Now()
+			backoff, delay, next = nextCertificateCheck(checked, backoff, err != nil || result.Missing)
+			schedule.Record(result, err, checked, next, backoff)
+			reload = result.Replaced && certificateChanged(active, result.Certificate)
+			if err != nil {
+				log.Warnf("TLS certificate maintenance failed; retrying in %s: %v", delay, err)
 			}
 		}) {
 			continue
@@ -92,19 +106,6 @@ func certificateMaintenance(ctx context.Context, cfg *config.Config, active *tls
 		if ctx.Err() != nil {
 			return
 		}
-
-		delay := certificateCheckInterval
-		if err != nil {
-			delay = backoff
-			backoff = min(2*backoff, certificateRetryMax)
-			if active == nil {
-				log.Errorf("TLS certificate unavailable; retrying in %s: %v", delay, err)
-			} else {
-				log.Warnf("TLS certificate maintenance failed; retaining the active certificate and retrying in %s: %v", delay, err)
-			}
-		} else {
-			backoff = certificateRetryMin
-		}
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
@@ -113,6 +114,14 @@ func certificateMaintenance(ctx context.Context, cfg *config.Config, active *tls
 		case <-timer.C:
 		}
 	}
+}
+
+func nextCertificateCheck(now time.Time, backoff time.Duration, retry bool) (time.Duration, time.Duration, time.Time) {
+	if !retry {
+		return 0, certificateCheckInterval, time.Time{}
+	}
+	delay := max(certificateRetryMin, backoff)
+	return min(2*delay, certificateRetryMax), delay, now.Add(delay)
 }
 
 func certificateChanged(active, loaded *tls.Certificate) bool {

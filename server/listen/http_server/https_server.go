@@ -89,7 +89,7 @@ func contextIterceptor(h controllers.HandlerFunc) http.HandlerFunc {
 		publicLogin := r.URL.Path == "/api/login" || r.URL.Path == "/api/login/2fa"
 		w.Header().Add("Vary", "Accept-Language, X-PMail-Lang")
 		liveUpdates := email.IsChangesPath(r.URL.Path)
-		if publicBootstrap || publicRegister || liveUpdates {
+		if publicBootstrap || publicRegister || liveUpdates || r.URL.Path == "/api/admin/tls-status" {
 			w.Header().Set("Cache-Control", "no-store")
 		}
 
@@ -181,6 +181,10 @@ func contextIterceptor(h controllers.HandlerFunc) http.HandlerFunc {
 			} else if !publicLogin && !publicBootstrap {
 				if isInbound {
 					refuse(401, response.NeedLogin, "inbound_login_required")
+					return
+				}
+				if r.URL.Path == "/api/admin/tls-status" {
+					refuse(http.StatusUnauthorized, response.NeedLogin, "login_exp")
 					return
 				}
 				if liveUpdates {

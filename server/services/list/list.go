@@ -12,6 +12,29 @@ import (
 	"github.com/Jinnrry/pmail/utils/context"
 )
 
+// Use a non-backslash escape so the same pattern works under MySQL's
+// SQL modes as well as under SQLite and PostgreSQL.
+var literalSearch = strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
+
+// Fix the fold's collation on server databases so that case-insensitive
+// ASCII matching is not dependent on a database's locale (e.g. Turkish I).
+func searchFold(driver, expression string) string {
+	switch driver {
+	case "postgres":
+		return `LOWER(CAST(` + expression + ` AS TEXT) COLLATE "C")`
+	case "mysql":
+		return "LOWER(CONVERT(" + expression + " USING utf8mb4) COLLATE utf8mb4_bin)"
+	default: // SQLite LOWER folds ASCII and leaves Chinese text unchanged.
+		return "LOWER(" + expression + ")"
+	}
+}
+
+// Address lists are stored as arrays of parsemail.User objects. Strip the
+// folded JSON field labels, not a quoted value that happens to equal a label.
+func searchAddressValues(driver, column string) string {
+	return `REPLACE(REPLACE(` + searchFold(driver, column) + `, '"emailaddress":', ''), '"name":', '')`
+}
+
 func countSQLFor(ctx *context.Context, tagInfo dto.SearchTag, keyword string, filters ...mailaddress.Filter) (string, []any) {
 	var predicate string
 	var addressArgs []any
@@ -61,10 +84,10 @@ func countSQLFor(ctx *context.Context, tagInfo dto.SearchTag, keyword string, fi
 	}
 
 	if !tagInfo.Starred && tagInfo.Type == consts.EmailTypeReceive && tagInfo.Status != consts.EmailStatusDrafts {
-		sql += " and type =? "
+		sql += " and e.type =? "
 		sqlParams = append(sqlParams, tagInfo.Type)
 	} else if !tagInfo.Starred && tagInfo.Type == consts.EmailTypeSend && tagInfo.Status != consts.EmailStatusDrafts {
-		sql += " and (type =? or ue.group_id=? or ue.status=1)"
+		sql += " and (e.type =? or ue.group_id=? or ue.status=1)"
 		sqlParams = append(sqlParams, tagInfo.Type, models.Sent)
 	}
 
@@ -82,8 +105,22 @@ func countSQLFor(ctx *context.Context, tagInfo dto.SearchTag, keyword string, fi
 	}
 
 	if keyword != "" {
-		sql += " and (subject like ? or text like ? )"
-		sqlParams = append(sqlParams, "%"+keyword+"%", "%"+keyword+"%")
+		pattern := "%" + literalSearch.Replace(keyword) + "%"
+		driver := db.Instance.DriverName()
+		match := " LIKE " + searchFold(driver, "?") + " ESCAPE '!'"
+		sql += " AND ("
+		for _, column := range []string{"e.subject", "e.text", "e.from_name", "e.from_address"} {
+			sql += searchFold(driver, column) + match + " OR "
+			sqlParams = append(sqlParams, pattern)
+		}
+		for _, column := range []string{"e." + db.Instance.Quote("to"), "e.cc"} {
+			sql += searchAddressValues(driver, column) + match + " OR "
+			sqlParams = append(sqlParams, pattern)
+		}
+		// Mailbox folder/status is not proof of authorship: users can move
+		// inbound mail into Sent. Require the original outbound owner.
+		sql += "(e.send_user_id=ue.user_id AND e.type=? AND e.status=? AND " + searchAddressValues(driver, "e.bcc") + match + "))"
+		sqlParams = append(sqlParams, consts.EmailTypeSend, consts.EmailStatusSent, pattern)
 	}
 
 	if predicate != "" {

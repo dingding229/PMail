@@ -236,7 +236,7 @@ func (p Outbound) deliver(ctx stdctx.Context, recipientDomain, from, fromDomain 
 				log.WithContext(ctx).Infof("audit_event=smtp_tls_verified recipient_domain=%q mx=%q ip=%s", recipientDomain, host, ip)
 				return nil
 			}
-			if isPermanentSMTPResponse(last) {
+			if isPermanentSMTPResponse(last) || smtp.IsRateLimited(last) {
 				return last
 			}
 			if !errors.Is(last, smtp.ErrTLSNegotiation) {
@@ -255,7 +255,7 @@ func (p Outbound) deliver(ctx stdctx.Context, recipientDomain, from, fromDomain 
 				log.WithContext(ctx).Warnf("audit_event=smtp_tls_downgrade recipient_domain=%q mx=%q ip=%s", recipientDomain, host, ip)
 				last = try("25", smtp.OpportunisticSTARTTLS)
 				best = moreSpecific(best, last)
-				if last == nil || isPermanentSMTPResponse(last) {
+				if last == nil || isPermanentSMTPResponse(last) || smtp.IsRateLimited(last) {
 					return last
 				}
 				if !errors.Is(last, smtp.ErrTLSNegotiation) {
@@ -266,7 +266,7 @@ func (p Outbound) deliver(ctx stdctx.Context, recipientDomain, from, fromDomain 
 			log.WithContext(ctx).Warnf("audit_event=smtp_cleartext_fallback recipient_domain=%q mx=%q ip=%s reason=%s", recipientDomain, host, ip, reason)
 			last = try("25", smtp.CleartextFallback)
 			best = moreSpecific(best, last)
-			if last == nil || isPermanentSMTPResponse(last) {
+			if last == nil || isPermanentSMTPResponse(last) || smtp.IsRateLimited(last) {
 				return last
 			}
 		}

@@ -6,7 +6,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
-	"github.com/Jinnrry/pmail/utils/securefile"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,6 +15,7 @@ import (
 	"github.com/Jinnrry/pmail/config"
 	"github.com/Jinnrry/pmail/db"
 	"github.com/Jinnrry/pmail/utils/errors"
+	"github.com/Jinnrry/pmail/utils/securefile"
 	"github.com/go-acme/lego/v4/certcrypto"
 	"github.com/go-acme/lego/v4/certificate"
 	"github.com/go-acme/lego/v4/challenge/dns01"
@@ -123,20 +123,42 @@ func certificateDomains(cfg *config.Config) []string {
 	if cfg.WebDomain != "" && (cfg.SSLType != config.SSLTypeAutoHTTP || cfg.HttpsEnabled != 2) {
 		domains = append(domains, cfg.WebDomain)
 	}
-	for _, domain := range cfg.Domains {
-		for _, prefix := range []string{"smtp.", "pop.", "imap."} {
-			name := prefix + domain
-			if !slices.Contains(domains, name) {
-				domains = append(domains, name)
-			}
+	for _, name := range mailCertificateDomains(cfg.Domains) {
+		if !slices.Contains(domains, name) {
+			domains = append(domains, name)
 		}
 	}
 	return domains
 }
 
+func mailCertificateDomains(domains []string) []string {
+	names := make([]string, 0, 3*len(domains))
+	for _, domain := range domains {
+		for _, prefix := range []string{"smtp.", "pop.", "imap."} {
+			if name := prefix + domain; !slices.Contains(names, name) {
+				names = append(names, name)
+			}
+		}
+	}
+	return names
+}
+
 // LoadCertificate only reads local files and checks the leaf validity window.
 // Return the loaded pair so listeners never need to reopen the files at startup.
 func LoadCertificate(cfg *config.Config) (*tls.Certificate, error) {
+	cert, err := ReadCertificate(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateCertificate(cert); err != nil {
+		return nil, err
+	}
+	return cert, nil
+}
+
+// ReadCertificate also returns expired pairs for status reporting. Only a
+// currently valid pair may be used by listeners.
+func ReadCertificate(cfg *config.Config) (*tls.Certificate, error) {
 	key, err := securefile.Read(cfg.SSLPrivateKeyPath)
 	if err != nil {
 		return nil, err
@@ -147,9 +169,6 @@ func LoadCertificate(cfg *config.Config) (*tls.Certificate, error) {
 	}
 	cert, err := tls.X509KeyPair(public, key)
 	if err != nil {
-		return nil, err
-	}
-	if err := validateCertificate(&cert); err != nil {
 		return nil, err
 	}
 	return &cert, nil
@@ -173,37 +192,24 @@ func validateCertificate(cert *tls.Certificate) error {
 	return nil
 }
 
-// MaintainCertificate obtains or renews automatic TLS material when warranted.
-// It never starts or restarts listeners. A nil cert requests initial issuance.
-func MaintainCertificate(ctx context.Context, cfg *config.Config, cert *tls.Certificate) (bool, error) {
-	var leaf *x509.Certificate
-	if cert != nil {
-		leaf = cert.Leaf
-	}
-	names, err := renewalDomains(ctx, cfg, leaf)
-	if err != nil || len(names) == 0 {
-		return false, err
-	}
-	err = obtainCertificate(ctx, cfg, names)
-	return err == nil, err
-}
-
-func obtainCertificate(ctx context.Context, cfg *config.Config, domains []string) error {
+// withIssuer holds the issuance gate across both orders and reuses the same
+// registered ACME client for the fallback order.
+func withIssuer(ctx context.Context, cfg *config.Config, run func(issuer) (CheckResult, error)) (CheckResult, error) {
 	select {
 	case issuanceGate <- struct{}{}:
 		defer func() { <-issuanceGate }()
 	case <-ctx.Done():
-		return ctx.Err()
+		return CheckResult{}, ctx.Err()
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return CheckResult{}, err
 	}
 	if cfg.Domain == "" || !Automatic(cfg) {
-		return errors.New("Automatic TLS requires an ACME mode and a configured domain")
+		return CheckResult{}, errors.New("Automatic TLS requires an ACME mode and a configured domain")
 	}
 	key, err := config.ReadPrivateKey()
 	if err != nil {
-		return fmt.Errorf("load ACME account key: %w", err)
+		return CheckResult{}, fmt.Errorf("load ACME account key: %w", err)
 	}
 	user := &MyUser{Email: "SSLMaster@" + cfg.Domain, key: key}
 	conf := lego.NewConfig(user)
@@ -211,7 +217,7 @@ func obtainCertificate(ctx context.Context, cfg *config.Config, domains []string
 	conf.Certificate.KeyType = certcrypto.RSA2048
 	client, err := lego.NewClient(conf)
 	if err != nil {
-		return err
+		return CheckResult{}, err
 	}
 	if cfg.SSLType == config.SSLTypeAutoHTTP {
 		err = client.Challenge.SetHTTP01Provider(GetHttpChallengeInstance())
@@ -219,7 +225,7 @@ func obtainCertificate(ctx context.Context, cfg *config.Config, domains []string
 		err = client.Challenge.SetDNS01Provider(GetDnsChallengeInstance(), dns01.AddDNSTimeout(60*time.Minute))
 	}
 	if err != nil {
-		return err
+		return CheckResult{}, err
 	}
 	// ACME newAccount returns the existing registration for a known key. It also
 	// recovers when a key was written before an earlier registration failed.
@@ -227,38 +233,52 @@ func obtainCertificate(ctx context.Context, cfg *config.Config, domains []string
 	if err != nil {
 		user.Registration, err = client.Registration.ResolveAccountByKey()
 		if err != nil {
-			return err
+			return CheckResult{}, err
 		}
 	}
 
+	return run(func(ctx context.Context, domains []string) (*tls.Certificate, error) {
+		return obtainCertificate(ctx, cfg, client, domains)
+	})
+}
+
+func obtainCertificate(ctx context.Context, cfg *config.Config, client *lego.Client, domains []string) (*tls.Certificate, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	log.Infof("Requesting ACME certificate for %s", strings.Join(domains, ", "))
 	certs, err := client.Certificate.Obtain(certificate.ObtainRequest{Domains: domains, Bundle: true})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	pair, err := tls.X509KeyPair(certs.Certificate, certs.PrivateKey)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := validateCertificate(&pair); err != nil {
-		return err
+		return nil, err
+	}
+	for _, name := range domains {
+		if err := pair.Leaf.VerifyHostname(name); err != nil {
+			return nil, err
+		}
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	for _, path := range []string{cfg.SSLPrivateKeyPath, cfg.SSLPublicKeyPath} {
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if err := securefile.Write(cfg.SSLPrivateKeyPath, certs.PrivateKey, false); err != nil {
-		return err
+		return nil, err
 	}
 	if err := os.WriteFile(cfg.SSLPublicKeyPath, certs.Certificate, 0644); err != nil { // #nosec G306 -- public leaf certificate; private key is separately written by securefile.Write with 0600.
-		return err
+		return nil, err
 	}
 	if err := os.WriteFile(filepath.Join(filepath.Dir(cfg.SSLPublicKeyPath), "issuerCert.crt"), certs.IssuerCertificate, 0644); err != nil { // #nosec G306 -- public issuer certificate chain, no private material.
 		log.Warnf("Could not save ACME issuer certificate: %v", err)
 	}
-	return nil
+	return &pair, nil
 }

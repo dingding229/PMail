@@ -226,3 +226,21 @@ func serveTLSMX(conn net.Conn, mode string, cert tls.Certificate) string {
 		}
 	}
 }
+
+func TestOutboundStopsMXFallbackOnThrottle(t *testing.T) {
+	dials := 0
+	p := Outbound{Resolver: dualStackFixture{}, Dial: func(_ context.Context, _, _ string) (net.Conn, error) {
+		dials++
+		server, client := net.Pipe()
+		go func() {
+			defer server.Close()
+			_, _ = fmt.Fprint(server, "421 4.7.28 retry later\r\n")
+		}()
+		return client, nil
+	}}
+	err := p.deliver(t.Context(), "recipient.example.net", "sender@example.test", "example.test", []string{"user@recipient.example.net"}, []byte("fixture"))
+	var reply *textproto.Error
+	if dials != 1 || !errors.As(err, &reply) || reply.Code != 421 {
+		t.Fatalf("throttled transport dialed %d time(s), err=%v", dials, err)
+	}
+}

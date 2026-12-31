@@ -1476,7 +1476,9 @@ paths:
       tags: [Queue]
       summary: Retry a queued delivery
       x-permission: owner
-      description: Queue item owner or admin. An invisible item is reported as not found.
+      description: >-
+        Queue item owner or admin. An invisible item is reported as not found.
+        The manually retried delivery may bypass a recipient-domain cooldown.
       parameters:
       - {$ref: '#/components/parameters/PMailLang'}
       - {$ref: '#/components/parameters/AcceptLanguage'}
@@ -1994,6 +1996,27 @@ paths:
         '404': {$ref: '#/components/responses/NotFound'}
         '405': {$ref: '#/components/responses/MethodNotAllowed'}
         '500': {$ref: '#/components/responses/InternalError'}
+  /api/admin/tls-status:
+    get:
+      operationId: getAdminTLSStatus
+      tags: [Administration]
+      summary: Get certificate coverage and renewal status
+      x-permission: admin
+      x-error-codes: {'401': [403], '403': [405]}
+      responses:
+        '200':
+          description: Current certificate and the last in-memory maintenance result.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [errorNo, errorMsg, data]
+                properties:
+                  errorNo: {const: 0}
+                  errorMsg: {const: ''}
+                  data: {$ref: '#/components/schemas/TLSStatus'}
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '403': {$ref: '#/components/responses/Forbidden'}
   /api/admin/overview:
     get:
       operationId: getAdminOverview
@@ -8267,11 +8290,45 @@ components:
           properties:
             unread: {type: integer, minimum: 0}
             has_mail: {type: boolean, description: True if a retained catch-all message exists in any folder.}
+    TLSStatus:
+      type: object
+      required: [mode, state, names, not_after, failed, checked_at, next_retry_at]
+      properties:
+        mode: {type: string, enum: [auto_http, auto_dns, custom, disabled]}
+        state:
+          type: string
+          enum: [ok, partial, failing, expired, none, disabled]
+          description: >-
+            Partial means a valid certificate lacks at least one configured mail hostname.
+            Failing means all configured mail hostnames are covered, but the valid certificate has
+            less than 30 days remaining and its most recent renewal attempt failed.
+        names:
+          type: array
+          items: {type: string}
+          description: DNS subject alternative names on the certificate, not the configured or requested names.
+        not_after: {type: [string, 'null'], format: date-time}
+        failed:
+          type: array
+          items:
+            type: object
+            required: [name, reason, detail]
+            properties:
+              name: {type: string, description: Requested name; empty for an order-wide diagnostic.}
+              reason: {type: string, enum: [http_challenge, dns, rate_limited, other]}
+              detail: {type: string, maxLength: 300, description: Sanitized diagnostic; excludes secrets and paths.}
+        checked_at: {type: [string, 'null'], format: date-time}
+        next_retry_at: {type: [string, 'null'], format: date-time}
     MailListRequest:
       type: object
       properties:
         address: {$ref: '#/components/schemas/MailboxAddressFilter'}
-        keyword: {type: string}
+        keyword:
+          type: string
+          description: >-
+            Literal case-insensitive substring in the subject, plain-text body, sender name or
+            address, or recipient names and addresses in To or Cc. Bcc is searched only for
+            the authenticated sender's own sent mail. Recipient JSON field names do not match.
+            HTML-only bodies are not searched when there is no text part.
         tag:
           type: string
           contentMediaType: application/json
@@ -8988,7 +9045,13 @@ components:
         email_id: {type: integer}
         mail_from: {type: string}
         rcpt_to: {type: string}
-        attempts: {type: integer}
+        attempts:
+          type: integer
+          description: >-
+            Recorded attempts toward the normal retry limit. Explicit SMTP throttles use a
+            separate 72-hour budget and do not consume normal attempts. SMTP 421 always
+            counts as a throttle; 450, 451 or 452 require an enhanced 4.7.x code with x at
+            least 2 and no greylist or graylist indication.
         max_attempts: {type: integer}
         next_retry_at: {type: string, format: date-time}
         status:
