@@ -6,7 +6,7 @@ RUN --mount=type=cache,target=/root/.npm npm ci --ignore-scripts --no-audit --no
 COPY web/ ./
 RUN VITE_MOCK=0 npm run build
 
-FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine3.24 AS backend
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine3.24 AS backend
 ARG TARGETOS
 ARG TARGETARCH
 ARG TARGETVARIANT

@@ -1,6 +1,6 @@
 module github.com/Jinnrry/pmail
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/alexedwards/scs/mysqlstore v0.0.0-20261119174900-ed2e92329119
@@ -18,8 +18,8 @@ require (
 	github.com/microcosm-cc/bluemonday v1.0.27
 	github.com/sirupsen/logrus v1.10.2
 	github.com/spf13/cast v1.10.0
-	golang.org/x/crypto v0.59.0
-	golang.org/x/net v0.63.0
+	golang.org/x/crypto v0.60.0
+	golang.org/x/net v0.64.0
 	golang.org/x/sys v0.50.0
 	golang.org/x/text v0.44.0
 	modernc.org/sqlite v1.62.0

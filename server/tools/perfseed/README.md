@@ -9,14 +9,14 @@ measured loops; POP3 opens a fresh transaction-state snapshot each iteration.
 From `server/`, at the baseline benchmark commit or at the optimized commit:
 
 ```sh
-GOTOOLCHAIN=go1.27.4 go test -tags perfseed -run '^$' -bench '^BenchmarkPMail' \
+GOTOOLCHAIN=go1.27.5 go test -tags perfseed -run '^$' -bench '^BenchmarkPMail' \
   -benchmem -benchtime=3x -p 1 ./services/list ./listen/imap_server ./listen/pop3_server
 ```
 
 On the optimized commit, inspect the actual list query plans with:
 
 ```sh
-GOTOOLCHAIN=go1.27.4 go test -tags perfseed -run '^TestPMailSQLiteQueryPlans$' \
+GOTOOLCHAIN=go1.27.5 go test -tags perfseed -run '^TestPMailSQLiteQueryPlans$' \
   -v ./services/list
 ```
 
